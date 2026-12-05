@@ -1,24 +1,52 @@
 #!/usr/bin/env python3
 """Undervisited Radar: rank the next Roblox breakout.
 
-Reads one snapshot of game records per input file and writes a ranked
-shortlist of the games under 25,000 visits most likely to reach 100,000
-visits within the 30 days after the snapshot.
+Input / output contract:
+  The program is run once per grading batch, not once per snapshot. It
+  reads every "*.in" file in the input directory -- the directory named
+  by the MAKEFUN_INPUT_DIR environment variable when that is set, else
+  /input -- and for each one writes a "<name>.out" file into the output
+  directory (MAKEFUN_OUTPUT_DIR, else /output). Each input file is one
+  snapshot, {"games": [game, ...]}, in UTF-8 JSON (a leading BOM is
+  tolerated); each output file is one JSON line, {"ranked": [id, ...]},
+  the shortlist for that snapshot, likeliest breakout first. A snapshot
+  that cannot be processed at all still gets an answer file holding an
+  empty list: an empty list is a valid answer, and the right one in a
+  week where nothing breaks out.
 
-The model is a logistic regression fitted offline on the twelve public
-practice snapshots (2,325 eligible games, 68 breakouts). Its weights are
-embedded below as constants; the program is pure standard library,
-deterministic, and runs in a few milliseconds per snapshot.
+What it ranks:
+  A game is a candidate when its total visits are under 25,000. The
+  shortlist names the candidates most likely to reach 100,000 visits
+  within the 30 days after the snapshot, at most 10 of them.
 
-How it decides:
-  * A platform-drift statistic (the median log-slope of established
-    games) classifies the week as viral / normal / quiet / no-breakout,
-    which caps how many picks are emitted -- an empty list when the week
+The model:
+  A logistic regression fitted offline on the twelve public practice
+  snapshots (2,325 eligible games, 68 breakouts). Its 33 features per
+  game, in fitted order, cover: size and recent level against the daily
+  rate the game still needs; the shape of its 14-day trajectory
+  (overall, recent and per-half log-slopes -- the weaker half's slope
+  carries the "sustained, not one spike" signal -- plus trend
+  cleanliness and acceleration); spike shape (one-day share of the
+  week, fading from the peak); staying power (favorites share of
+  visits, average session minutes, and their interactions with
+  sustained growth); launch strength (visits per day since release,
+  brand-new and single-day-history flags); three trend-extrapolated
+  30-day totals measured against the 100,000 bar; and the platform
+  drift described below. The fitted weights are embedded as constants;
+  the program is pure standard library, deterministic (probability
+  ties break by game id, so reruns are byte-identical), and runs in a
+  few milliseconds per snapshot.
+
+Output policy (how many picks, and which):
+  * A platform-drift statistic -- the median log-slope of daily visits
+    among established (>= 25,000 visits) games -- classifies the week:
+    drift above +0.012 is "viral", above -0.002 "normal", above -0.017
+    "quiet", anything lower "none"; with too few established games to
+    judge, the week counts as "normal". The kind caps the shortlist at
+    10 / 7 / 5 / 0 picks respectively -- an empty list when the week
     looks dead, because any pick scores zero in a week with no breakout.
-  * Each eligible game is scored from its recent level against the daily
-    rate it needs, the shape of its 14-day trajectory (sustained growth
-    in both halves beats one spike), trend-extrapolated 30-day totals,
-    and staying-power signals (favorites share, session length).
+  * A candidate is listed only when its estimated breakout probability
+    clears 0.08, however much room the cap leaves.
   * Games older than 90 days are never picked: in all practice data, no
     game that old ever broke out.
 """
@@ -50,6 +78,20 @@ TARGET_VISITS = 100000.0
 
 
 # --- small numeric helpers ------------------------------------------------
+
+def _num(value, default):
+    """float(value) when value is a usable number, else the default.
+
+    A field that is present but null (or not a number at all) must not
+    raise here: the caller's default stands in for it.
+    """
+    if value is None:
+        return float(default)
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
+
 
 def lin_slope(ys):
     """Least-squares slope of ys against 0..n-1, with the fit's R^2."""
@@ -116,8 +158,8 @@ def game_features(g, drift):
     dv = [float(v) for v in g.get("daily_visits", [])]
     n = len(dv)
     visits = float(g.get("visits", 0))
-    favs = float(g.get("favorites", 0))
-    sess = float(g.get("avg_session_min", 0.0))
+    favs = _num(g.get("favorites"), 0)
+    sess = _num(g.get("avg_session_min"), 0.0)
     age = float(g.get("days_since_release", 1))
 
     # The active segment: the days of the window the game existed in.
@@ -218,8 +260,25 @@ def breakout_probability(features):
 
 # --- ranking ----------------------------------------------------------------
 
+def normalize_game(g):
+    """A copy of a raw game record with its optional fields defaulted.
+
+    The snapshot format promises favorites, avg_session_min and creator,
+    but a missing or null one must not cost the whole snapshot: the two
+    numbers fall back to 0 and creator to an empty string. Required
+    fields (visits, daily_visits, days_since_release) pass through as
+    they are.
+    """
+    g = dict(g)
+    g["favorites"] = _num(g.get("favorites"), 0)
+    g["avg_session_min"] = _num(g.get("avg_session_min"), 0.0)
+    creator = g.get("creator")
+    g["creator"] = creator if isinstance(creator, str) else ""
+    return g
+
+
 def rank_snapshot(snapshot):
-    games = snapshot.get("games", [])
+    games = [normalize_game(g) for g in snapshot.get("games", [])]
     drift = platform_drift(games)
     kind = week_kind(drift)
     cap = PICK_CAPS[kind]
